@@ -1,0 +1,20 @@
+[package]
+name = "cratewright"
+version = "0.1.0"
+edition = "2024"
+authors = ["Ada Morgan"]
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+rmcp = { version = "3", default-features = false, features = ["server", "macros", "schemars", "transport-async-rw", "base64"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time"] }
+uuid = { version = "1", features = ["v4"] }
+rustix = { version = "1", features = ["fs"] }
+tree-sitter-highlight = "0.26"
+tree-sitter-rust = "0.24"
+unicode-ident = "1"
+winit = { version = "0.30", default-features = false, features = ["x11"] }
+url = "2"

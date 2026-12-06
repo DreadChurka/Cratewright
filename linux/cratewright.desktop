@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Cratewright
+Comment=Edit Rust projects and inspect Cargo workspaces
+Exec=cratewright --welcome
+Icon=cratewright
+Terminal=false
+Categories=Development;IDE;
+Keywords=Rust;Cargo;Editor;
+StartupWMClass=cratewright

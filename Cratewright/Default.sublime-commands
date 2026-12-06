@@ -1,0 +1,5 @@
+[
+    { "caption": "Cratewright: Open or Switch Cargo Workspace…", "command": "cratewright_open_workspace" },
+    { "caption": "Cratewright: Workspace Actions…", "command": "cratewright_workspace_actions" },
+    { "caption": "Cratewright: Close Cargo Workspace", "command": "cratewright_close_workspace" }
+]
