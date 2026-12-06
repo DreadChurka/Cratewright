@@ -198,7 +198,9 @@ impl Projects {
         self.name.clear();
     }
 
-    pub(super) fn buttons(&mut self, ui: &mut egui::Ui) {
+    /// Draws the open/new buttons and reports whether either was clicked.
+    pub(super) fn buttons(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut clicked = false;
         for (mode, label) in [
             (Mode::Open, "Open project…"),
             (Mode::Create, "New project…"),
@@ -206,8 +208,10 @@ impl Projects {
             if ui.button(label).clicked() {
                 self.mode = Some(mode);
                 self.navigate(&self.dir.clone());
+                clicked = true;
             }
         }
+        clicked
     }
 
     pub(super) fn welcome(&mut self, ui: &mut egui::Ui) -> Option<Action> {
@@ -222,7 +226,9 @@ impl Projects {
         ui.add_space(16.);
         ui.heading("Open or create a Rust project");
         ui.add_space(8.);
-        ui.horizontal(|ui| self.buttons(ui));
+        ui.horizontal(|ui| {
+            self.buttons(ui);
+        });
         ui.separator();
         ui.label(format!("Cargo projects in {}", self.dir.display()));
         let mut action = None;

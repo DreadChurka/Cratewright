@@ -1,5 +1,6 @@
 mod chat;
 mod code;
+mod files;
 mod github;
 mod inspector;
 mod mcp;
@@ -121,34 +122,73 @@ struct Editor {
     sidebar: Sidebar,
     github: github::GitHub,
     inspector: inspector::Inspector,
-    folder: PathBuf,
-    entries: Vec<(bool, PathBuf)>,
+    files: files::FileTree,
     pending: Option<Action>,
     quitting: bool,
     report: String,
     job: Option<mpsc::Receiver<String>>,
+    logo: Option<egui::TextureHandle>,
+}
+
+const LOGO: &[u8] = include_bytes!("../assets/brand/icon.png");
+
+fn logo(ctx: &egui::Context) -> egui::TextureHandle {
+    let icon = eframe::icon_data::from_png_bytes(LOGO)
+        .expect("embedded Cratewright icon must be a valid PNG");
+    let image = egui::ColorImage::from_rgba_unmultiplied(
+        [icon.width as usize, icon.height as usize],
+        &icon.rgba,
+    );
+    ctx.load_texture(
+        "cratewright-logo",
+        image,
+        egui::TextureOptions {
+            mipmap_mode: Some(egui::TextureFilter::Linear),
+            ..egui::TextureOptions::LINEAR
+        },
+    )
+}
+
+/// Rust-toned accent, rounder controls and roomier spacing for both themes.
+fn theme(ctx: &egui::Context) {
+    use egui::{Color32, CornerRadius, Margin, vec2};
+    ctx.all_styles_mut(|style| {
+        style.spacing.item_spacing = vec2(8., 6.);
+        style.spacing.button_padding = vec2(10., 4.);
+        style.spacing.menu_margin = Margin::same(8);
+        style.spacing.window_margin = Margin::same(12);
+        let v = &mut style.visuals;
+        let (fill, text, link) = if v.dark_mode {
+            (
+                Color32::from_rgb(0x8a, 0x3f, 0x1a),
+                Color32::from_rgb(0xff, 0xf1, 0xe6),
+                Color32::from_rgb(0xe8, 0x91, 0x5a),
+            )
+        } else {
+            (
+                Color32::from_rgb(0xf3, 0xc9, 0xa8),
+                Color32::from_rgb(0x5a, 0x24, 0x08),
+                Color32::from_rgb(0xa2, 0x46, 0x1a),
+            )
+        };
+        v.selection.bg_fill = fill;
+        v.selection.stroke.color = text;
+        v.hyperlink_color = link;
+        for w in [
+            &mut v.widgets.noninteractive,
+            &mut v.widgets.inactive,
+            &mut v.widgets.hovered,
+            &mut v.widgets.active,
+            &mut v.widgets.open,
+        ] {
+            w.corner_radius = CornerRadius::same(6);
+        }
+        v.window_corner_radius = CornerRadius::same(10);
+        v.menu_corner_radius = CornerRadius::same(8);
+    });
 }
 
 impl Editor {
-    fn browse(&mut self, folder: &Path) -> io::Result<()> {
-        let mut entries = Vec::new();
-        for entry in fs::read_dir(folder)? {
-            let entry = entry?;
-            let ty = entry.file_type()?;
-            if ty.is_dir()
-                && ![".git", "target"].contains(&entry.file_name().to_string_lossy().as_ref())
-            {
-                entries.push((true, entry.path()));
-            } else if ty.is_file() {
-                entries.push((false, entry.path()));
-            }
-        }
-        entries.sort_by(|(ad, a), (bd, b)| bd.cmp(ad).then(a.cmp(b)));
-        self.folder = folder.to_owned();
-        self.entries = entries;
-        Ok(())
-    }
-
     fn perform(&mut self, action: Action, ctx: &egui::Context) -> io::Result<()> {
         match action {
             Action::Create(parent, name, kind) => {
@@ -173,7 +213,7 @@ impl Editor {
             }
             Action::Open(path) => {
                 let workspace = Workspace::open(&path)?;
-                self.browse(&workspace.root)?;
+                self.files = files::FileTree::open(&workspace.root)?;
 
                 let project = workspace
                     .root
@@ -216,7 +256,7 @@ impl Editor {
             Action::Close => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Title("Cratewright".into()));
                 self.workspace = None;
-                self.entries.clear();
+                self.files = Default::default();
                 self.job = None;
                 self.sharing = None;
                 self.inspector = Default::default();
@@ -256,6 +296,94 @@ impl Editor {
         true
     }
 
+    fn top_bar(&mut self, ctx: &egui::Context, enabled: bool, fullscreen: bool) {
+        let logo = self.logo.get_or_insert_with(|| logo(ctx)).clone();
+        egui::TopBottomPanel::top("workspace")
+            .frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(10, 6)))
+            .show(ctx, |ui| {
+                ui.add_enabled_ui(enabled, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.menu_button(egui::RichText::new("☰").size(18.), |ui| {
+                            self.menu(ui, ctx, fullscreen)
+                        })
+                        .response
+                        .on_hover_text("Menu");
+                        ui.add(
+                            egui::Image::new(egui::load::SizedTexture::from_handle(&logo))
+                                .fit_to_exact_size(egui::vec2(26., 26.)),
+                        );
+                        ui.label(egui::RichText::new("Cratewright").strong().size(16.));
+                        if let Some(w) = &self.workspace {
+                            ui.label(egui::RichText::new("›").weak());
+                            ui.label(w.root.file_name().unwrap_or_default().to_string_lossy());
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if self.sharing.is_some() {
+                                ui.label(
+                                    egui::RichText::new("● Sharing via MCP")
+                                        .small()
+                                        .color(ui.visuals().hyperlink_color),
+                                );
+                            }
+                        });
+                    });
+                });
+            });
+    }
+
+    fn menu(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, fullscreen: bool) {
+        let section = |ui: &mut egui::Ui, title: &str| {
+            ui.label(egui::RichText::new(title).small().weak());
+        };
+        ui.set_min_width(210.);
+        section(ui, "Project");
+        let mut chosen = self.projects.buttons(ui);
+        if self.workspace.is_some() && ui.button("Close project").clicked() {
+            self.request(Action::Close, ctx);
+            chosen = true;
+        }
+        ui.separator();
+        section(ui, "Tools");
+        if ui.button("Agents").clicked() {
+            self.chat.toggle();
+            chosen = true;
+        }
+        if ui.button("Settings").clicked() {
+            self.code.configure();
+            chosen = true;
+        }
+        if self.workspace.is_some() {
+            ui.separator();
+            section(ui, "MCP");
+            if self.sharing.is_some() {
+                if ui.button("Copy MCP config").clicked() {
+                    match std::env::current_exe() {
+                        Ok(exe) => ctx.copy_text(serde_json::json!({"mcpServers":{"cratewright":{"command":exe,"args":["--mcp"]}}}).to_string()),
+                        Err(e) => self.report = e.to_string(),
+                    }
+                    chosen = true;
+                }
+                if ui.button("Stop MCP").clicked() {
+                    self.sharing = None;
+                    chosen = true;
+                }
+            } else if ui.button("Share via MCP").clicked() {
+                self.share(ctx);
+                chosen = true;
+            }
+        }
+        ui.separator();
+        section(ui, "View");
+        let label = if fullscreen { "Exit fullscreen" } else { "Fullscreen" };
+        if ui.add(egui::Button::new(label).shortcut_text("F11")).clicked() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
+            chosen = true;
+        }
+        if chosen {
+            ui.close_menu();
+        }
+    }
+
     fn start_check(&mut self, ctx: &egui::Context) {
         if self.job.is_some() || !self.save() {
             return;
@@ -277,7 +405,7 @@ impl Editor {
 impl eframe::App for Editor {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.poll_mcp(ctx);
-        let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(true));
+        let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F11)) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
         }
@@ -298,34 +426,7 @@ impl eframe::App for Editor {
         if enabled && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) {
             self.save();
         }
-        egui::TopBottomPanel::top("workspace").show(ctx, |ui| {
-            ui.add_enabled_ui(enabled, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("Agents").clicked() { self.chat.toggle(); }
-                    if ui.button("Settings").clicked() {self.code.configure();}
-                    if ui.button(if fullscreen { "Exit fullscreen" } else { "Fullscreen" }).on_hover_text("F11").clicked() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
-                    }
-                    if self.workspace.is_some(){self.projects.buttons(ui);}
-                    if self.sharing.is_some() {
-                        if ui.button("Copy MCP config").clicked() {
-                            match std::env::current_exe() {
-                                Ok(exe) => ctx.copy_text(serde_json::json!({"mcpServers":{"cratewright":{"command":exe,"args":["--mcp"]}}}).to_string()),
-                                Err(e) => self.report = e.to_string(),
-                            }
-                        }
-                        if ui.button("Stop MCP").clicked() {
-                            self.sharing = None;
-                        }
-                    } else if self.workspace.is_some() && ui.button("Share via MCP").clicked() {
-                        self.share(ctx);
-                    }
-                    if self.workspace.is_some() && ui.button("Close project").clicked() {
-                        self.request(Action::Close, ctx);
-                    }
-                });
-            });
-        });
+        self.top_bar(ctx, enabled, fullscreen);
         self.chat.show(
             ctx,
             self.workspace.as_ref().map(|w| w.root.as_path()),
@@ -350,45 +451,12 @@ impl eframe::App for Editor {
                         }
                         return;
                     }
-                    ui.label(
-                        self.folder
-                            .strip_prefix(&root)
-                            .unwrap_or(&self.folder)
-                            .display()
-                            .to_string(),
-                    );
-                    let mut folder = None;
-                    if self.folder != root && ui.button("↑ Parent folder").clicked() {
-                        folder = self.folder.parent().map(Path::to_owned);
-                    }
-                    let mut open = None;
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        for (dir, path) in &self.entries {
-                            let name = path.file_name().unwrap().to_string_lossy();
-                            let selected = self
-                                .workspace
-                                .as_ref()
-                                .is_some_and(|w| w.document.path == *path);
-                            let label = if *dir {
-                                format!("{name}/")
-                            } else {
-                                name.into_owned()
-                            };
-                            if ui.selectable_label(selected, label).clicked() {
-                                if *dir {
-                                    folder = Some(path.clone());
-                                } else if !selected {
-                                    open = Some(path.clone());
-                                }
-                            }
-                        }
-                    });
-                    if let Some(path) = folder
-                        && let Err(e) = self.browse(&path)
-                    {
-                        self.report = e.to_string();
-                    }
-                    if let Some(path) = open {
+                    let current = self
+                        .workspace
+                        .as_ref()
+                        .map(|w| w.document.path.clone())
+                        .unwrap_or_default();
+                    if let Some(path) = self.files.show(ui, &current) {
                         self.request(Action::Edit(path), ctx);
                     }
                 });
@@ -399,7 +467,7 @@ impl eframe::App for Editor {
                 .resizable(true)
                 .default_height(130.)
                 .show(ctx, |ui| {
-                    ui.heading("Output");
+                    ui.label(egui::RichText::new("Output").strong());
                     egui::ScrollArea::both().show(ui, |ui| {
                         ui.monospace(&self.report);
                     });
@@ -431,16 +499,19 @@ impl eframe::App for Editor {
                 );
                 ui.horizontal(|ui| {
                     ui.strong(label);
-                    if ui.button("Save").clicked() {
-                        self.save();
-                    }
-                    if ui
-                        .add_enabled(self.job.is_none(), egui::Button::new("Save & check"))
-                        .clicked()
-                    {
-                        self.start_check(ctx);
-                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(self.job.is_none(), egui::Button::new("Save & check"))
+                            .clicked()
+                        {
+                            self.start_check(ctx);
+                        }
+                        if ui.button("Save").on_hover_text("Ctrl+S").clicked() {
+                            self.save();
+                        }
+                    });
                 });
+                ui.separator();
                 let workspace = self.workspace.as_mut().unwrap();
                 let doc = &mut workspace.document;
                 ui.push_id(egui::Id::new(&doc.path), |ui| {
@@ -520,15 +591,19 @@ fn main() -> eframe::Result {
             })),
             viewport: egui::ViewportBuilder::default()
                 .with_app_id("cratewright")
-                .with_fullscreen(true)
+                .with_maximized(true)
                 .with_decorations(true)
                 .with_icon(
-                    eframe::icon_data::from_png_bytes(include_bytes!("../assets/brand/icon.png"))
+                    eframe::icon_data::from_png_bytes(LOGO)
                         .expect("embedded Cratewright icon must be a valid PNG"),
                 ),
             ..Default::default()
         },
         Box::new(move |cc| {
+            theme(&cc.egui_ctx);
+            // Window managers may ignore the creation-time hint, so ask again once mapped.
+            cc.egui_ctx
+                .send_viewport_cmd(egui::ViewportCommand::Maximized(true));
             let mut app = Editor::default();
             if !welcome && (path.is_file() || path.join("Cargo.toml").exists()) {
                 app.apply(Action::Open(path), &cc.egui_ctx);
