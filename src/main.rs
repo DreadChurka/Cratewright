@@ -1,5 +1,6 @@
 mod chat;
 mod code;
+mod github;
 mod inspector;
 mod mcp;
 mod navigation;
@@ -102,6 +103,14 @@ enum Action {
     Quit,
 }
 
+#[derive(Default, PartialEq)]
+enum Sidebar {
+    Files,
+    #[default]
+    Cargo,
+    GitHub,
+}
+
 #[derive(Default)]
 struct Editor {
     workspace: Option<Workspace>,
@@ -109,7 +118,8 @@ struct Editor {
     chat: chat::Chat,
     code: code::CodeEditor,
     sharing: Option<mcp::Sharing>,
-    cargo_view: bool,
+    sidebar: Sidebar,
+    github: github::GitHub,
     inspector: inspector::Inspector,
     folder: PathBuf,
     entries: Vec<(bool, PathBuf)>,
@@ -177,6 +187,7 @@ impl Editor {
                 self.job = None;
                 self.sharing = None;
                 self.inspector = Default::default();
+                self.github = Default::default();
                 self.code.reset_workspace();
                 self.report.clear();
             }
@@ -209,6 +220,7 @@ impl Editor {
                 self.job = None;
                 self.sharing = None;
                 self.inspector = Default::default();
+                self.github = Default::default();
                 self.code.reset_workspace();
                 self.report.clear();
             }
@@ -265,6 +277,10 @@ impl Editor {
 impl eframe::App for Editor {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.poll_mcp(ctx);
+        let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(true));
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F11)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
+        }
         if ctx.input(|i| i.viewport().close_requested())
             && !self.quitting
             && self.workspace.as_ref().is_some_and(|w| w.document.dirty())
@@ -287,6 +303,9 @@ impl eframe::App for Editor {
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Agents").clicked() { self.chat.toggle(); }
                     if ui.button("Settings").clicked() {self.code.configure();}
+                    if ui.button(if fullscreen { "Exit fullscreen" } else { "Fullscreen" }).on_hover_text("F11").clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
+                    }
                     if self.workspace.is_some(){self.projects.buttons(ui);}
                     if self.sharing.is_some() {
                         if ui.button("Copy MCP config").clicked() {
@@ -307,15 +326,25 @@ impl eframe::App for Editor {
                 });
             });
         });
+        self.chat.show(
+            ctx,
+            self.workspace.as_ref().map(|w| w.root.as_path()),
+            self.sharing.is_some(),
+        );
         if let Some(root) = self.workspace.as_ref().map(|w| w.root.clone()) {
             egui::SidePanel::left("files").show(ctx, |ui| {
                 ui.add_enabled_ui(enabled, |ui| {
                     ui.horizontal(|ui| {
-                        ui.selectable_value(&mut self.cargo_view, false, "Files");
-                        ui.selectable_value(&mut self.cargo_view, true, "Cargo");
+                        ui.selectable_value(&mut self.sidebar, Sidebar::Files, "Files");
+                        ui.selectable_value(&mut self.sidebar, Sidebar::Cargo, "Cargo");
+                        ui.selectable_value(&mut self.sidebar, Sidebar::GitHub, "GitHub");
                     });
                     ui.separator();
-                    if self.cargo_view {
+                    if self.sidebar == Sidebar::GitHub {
+                        self.github.show(ui, &root);
+                        return;
+                    }
+                    if self.sidebar == Sidebar::Cargo {
                         if let Some(action) = self.inspector.show(ui, &root) {
                             self.request(action, ctx);
                         }
@@ -438,11 +467,6 @@ impl eframe::App for Editor {
         if let Some(error) = self.code.navigation_error() {
             self.report = error;
         }
-        self.chat.show(
-            ctx,
-            self.workspace.as_ref().map(|w| w.root.as_path()),
-            self.sharing.is_some(),
-        );
         self.code.settings(ctx);
         if let Some(action) = self.projects.dialog(ctx) {
             self.request(action, ctx);
@@ -496,6 +520,7 @@ fn main() -> eframe::Result {
             })),
             viewport: egui::ViewportBuilder::default()
                 .with_app_id("cratewright")
+                .with_fullscreen(true)
                 .with_decorations(true)
                 .with_icon(
                     eframe::icon_data::from_png_bytes(include_bytes!("../assets/brand/icon.png"))
@@ -504,10 +529,7 @@ fn main() -> eframe::Result {
             ..Default::default()
         },
         Box::new(move |cc| {
-            let mut app = Editor {
-                cargo_view: true,
-                ..Default::default()
-            };
+            let mut app = Editor::default();
             if !welcome && (path.is_file() || path.join("Cargo.toml").exists()) {
                 app.apply(Action::Open(path), &cc.egui_ctx);
                 if share && app.workspace.is_some() {

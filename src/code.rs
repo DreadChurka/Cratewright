@@ -189,28 +189,30 @@ impl Default for Preferences {
         }
     }
 }
+pub(super) fn config_path(file: &str) -> Option<PathBuf> {
+    env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")))
+        .map(|p| p.join("cratewright").join(file))
+}
+
+pub(super) fn save_config(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    let dir = path.parent().unwrap();
+    fs::create_dir_all(dir)?;
+    let mut staged = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(staged.as_file_mut(), value)?;
+    staged.persist(path)?;
+    Ok(())
+}
+
 impl Preferences {
-    fn path() -> Option<PathBuf> {
-        env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")))
-            .map(|p| p.join("cratewright/editor.json"))
-    }
     fn load() -> Self {
-        let mut prefs: Self = Self::path()
+        let mut prefs: Self = config_path("editor.json")
             .and_then(|p| fs::read(p).ok())
             .and_then(|s| serde_json::from_slice(&s).ok())
             .unwrap_or_default();
         prefs.minimum = prefs.minimum.clamp(1, 6);
         prefs
-    }
-    fn save_to(&self, path: &Path) -> io::Result<()> {
-        let dir = path.parent().unwrap();
-        fs::create_dir_all(dir)?;
-        let mut staged = tempfile::NamedTempFile::new_in(dir)?;
-        serde_json::to_writer(staged.as_file_mut(), self)?;
-        staged.persist(path)?;
-        Ok(())
     }
 }
 
@@ -295,9 +297,9 @@ impl CodeEditor {
                 .changed();
             ui.label("Ctrl+Space opens completions manually.");
             if auto || count {
-                let saved = Preferences::path()
+                let saved = config_path("editor.json")
                     .ok_or_else(|| io::Error::other("No configuration directory"))
-                    .and_then(|p| self.prefs.save_to(&p));
+                    .and_then(|p| save_config(&p, &self.prefs));
                 self.error = saved
                     .err()
                     .map(|e| format!("Could not save settings: {e}"))
@@ -796,11 +798,13 @@ mod tests {
     fn preferences_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cratewright/editor.json");
-        Preferences {
-            automatic: false,
-            minimum: 4,
-        }
-        .save_to(&path)
+        save_config(
+            &path,
+            &Preferences {
+                automatic: false,
+                minimum: 4,
+            },
+        )
         .unwrap();
         let saved: Preferences = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         assert!(!saved.automatic);

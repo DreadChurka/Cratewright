@@ -1,5 +1,5 @@
 use eframe::egui;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -84,6 +84,78 @@ fn codex_turn(
     Ok((id, reply))
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+enum Provider {
+    #[default]
+    Codex,
+    Claude,
+}
+
+impl Provider {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Codex => "Codex",
+            Self::Claude => "Claude",
+        }
+    }
+
+    fn turn(
+        self,
+        root: &Path,
+        session: Option<&str>,
+        text: &str,
+        shared: bool,
+    ) -> io::Result<(String, String)> {
+        match self {
+            Self::Codex => codex_turn(Path::new("codex"), root, session, text, shared),
+            Self::Claude => claude_turn(Path::new("claude"), root, session, text, shared),
+        }
+    }
+}
+
+fn claude_turn(
+    executable: &Path,
+    root: &Path,
+    session: Option<&str>,
+    text: &str,
+    shared: bool,
+) -> io::Result<(String, String)> {
+    let mut cmd = Command::new(executable);
+    cmd.current_dir(root)
+        .args(["--print", "--output-format", "json", "--strict-mcp-config"]);
+    if shared {
+        cmd.arg("--mcp-config").arg(
+            json!({"mcpServers":{"cratewright":{
+                "command":env::current_exe()?, "args":["--mcp"]
+            }}})
+            .to_string(),
+        );
+    }
+    if let Some(id) = session {
+        cmd.args(["--resume", id]);
+    }
+    let output = piped(&mut cmd, text.as_bytes()).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            io::Error::other("Install Claude Code and make sure claude is on PATH.")
+        } else {
+            error
+        }
+    })?;
+    let result: Value = serde_json::from_slice(&output.stdout)?;
+    let reply = result["result"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| io::Error::other("Claude returned an empty reply"))?;
+    if result["is_error"] == true {
+        return Err(io::Error::other(reply.to_owned()));
+    }
+    let id = result["session_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| io::Error::other("Claude returned no conversation ID"))?;
+    Ok((id.into(), reply.into()))
+}
+
 fn submit(ui: &mut egui::Ui, draft: &mut String, available: bool) -> bool {
     let field = ui.add(
         egui::TextEdit::multiline(draft)
@@ -108,14 +180,14 @@ struct Conversation {
     pending: Option<mpsc::Receiver<io::Result<(String, String)>>>,
 }
 impl Conversation {
-    fn show(&mut self, ui: &mut egui::Ui, root: &Path, shared: bool) {
+    fn show(&mut self, ui: &mut egui::Ui, root: &Path, shared: bool, provider: Provider) {
         if let Some(rx) = &self.pending
             && let Ok(result) = rx.try_recv()
         {
             match result {
                 Ok((id, reply)) => {
                     self.session = Some(id);
-                    self.messages.push(("Codex".into(), reply));
+                    self.messages.push((provider.name().into(), reply));
                 }
                 Err(e) => {
                     if self.draft.is_empty()
@@ -129,7 +201,7 @@ impl Conversation {
             self.pending = None;
         }
         egui::ScrollArea::vertical()
-            .id_salt(root)
+            .id_salt((root, provider))
             .max_height(240.)
             .stick_to_bottom(true)
             .show(ui, |ui| {
@@ -140,7 +212,7 @@ impl Conversation {
                 }
             });
         if self.pending.is_some() {
-            ui.label("Waiting for Codex…");
+            ui.label(format!("Waiting for {}…", provider.name()));
         }
         if submit(ui, &mut self.draft, self.pending.is_none()) {
             let text = std::mem::take(&mut self.draft);
@@ -148,7 +220,7 @@ impl Conversation {
             let session = self.session.clone();
             let root = root.to_owned();
             self.pending = Some(worker(ui.ctx(), move || {
-                codex_turn(Path::new("codex"), &root, session.as_deref(), &text, shared)
+                provider.turn(&root, session.as_deref(), &text, shared)
             }));
         }
     }
@@ -344,38 +416,138 @@ impl Mail {
     }
 }
 
+#[derive(Default, Debug, PartialEq, Clone, Copy, Serialize, Deserialize)]
+enum Dock {
+    #[default]
+    Floating,
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
 #[derive(Default)]
 pub(super) struct Chat {
     visible: bool,
+    dock: Option<Dock>,
+    settings_error: Option<String>,
     mail_mode: bool,
+    provider: Provider,
     mail: Mail,
-    conversations: HashMap<PathBuf, Conversation>,
+    conversations: HashMap<(PathBuf, Provider), Conversation>,
 }
 impl Chat {
     pub(super) fn toggle(&mut self) {
         self.visible = !self.visible;
     }
-    pub(super) fn show(&mut self, ctx: &egui::Context, root: Option<&Path>, shared: bool) {
-        egui::Window::new("Agents")
-            .open(&mut self.visible)
-            .default_width(430.)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.mail_mode, false, "Codex");
-                    ui.selectable_value(&mut self.mail_mode, true, "Mailbox");
-                });
-                ui.separator();
-                if self.mail_mode {
-                    self.mail.show(ui);
-                } else if let Some(root) = root {
-                    self.conversations
-                        .entry(root.to_owned())
-                        .or_default()
-                        .show(ui, root, shared);
-                } else {
-                    ui.label("Open a workspace to start a Codex conversation.");
+
+    fn contents(&mut self, ui: &mut egui::Ui, root: Option<&Path>, shared: bool, dock: Dock) {
+        let mut selected = dock;
+        ui.horizontal_wrapped(|ui| {
+            for provider in [Provider::Codex, Provider::Claude] {
+                if ui
+                    .selectable_label(
+                        !self.mail_mode && self.provider == provider,
+                        provider.name(),
+                    )
+                    .clicked()
+                {
+                    self.mail_mode = false;
+                    self.provider = provider;
                 }
-            });
+            }
+            if ui.selectable_label(self.mail_mode, "Mailbox").clicked() {
+                self.mail_mode = true;
+            }
+            egui::ComboBox::from_label("Dock")
+                .selected_text(format!("{dock:?}"))
+                .show_ui(ui, |ui| {
+                    for edge in [
+                        Dock::Floating,
+                        Dock::Left,
+                        Dock::Right,
+                        Dock::Top,
+                        Dock::Bottom,
+                    ] {
+                        ui.selectable_value(&mut selected, edge, format!("{edge:?}"));
+                    }
+                });
+        });
+        if selected != dock {
+            self.dock = Some(selected);
+            self.settings_error = super::code::config_path("agent-dock.json")
+                .ok_or_else(|| io::Error::other("No configuration directory"))
+                .and_then(|path| super::code::save_config(&path, &selected))
+                .err()
+                .map(|e| format!("Could not save dock preference: {e}"));
+            ui.ctx().request_repaint();
+        }
+        if let Some(message) = &self.settings_error {
+            ui.label(message);
+        }
+        ui.separator();
+        if self.mail_mode {
+            self.mail.show(ui);
+        } else if let Some(root) = root {
+            self.conversations
+                .entry((root.to_owned(), self.provider))
+                .or_default()
+                .show(ui, root, shared, self.provider);
+        } else {
+            ui.label(format!(
+                "Open a workspace to start a {} conversation.",
+                self.provider.name()
+            ));
+        }
+    }
+
+    pub(super) fn show(&mut self, ctx: &egui::Context, root: Option<&Path>, shared: bool) {
+        if !self.visible {
+            return;
+        }
+        let dock = *self.dock.get_or_insert_with(|| {
+            super::code::config_path("agent-dock.json")
+                .and_then(|p| fs::read(p).ok())
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or_default()
+        });
+        let mut contents = |ui: &mut egui::Ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("agent-panel")
+                .show(ui, |ui| self.contents(ui, root, shared, dock));
+        };
+        match dock {
+            Dock::Floating => {
+                let mut open = true;
+                egui::Window::new("Agents")
+                    .open(&mut open)
+                    .default_width(430.)
+                    .show(ctx, contents);
+                self.visible = open;
+            }
+            Dock::Left | Dock::Right => {
+                let panel = if dock == Dock::Left {
+                    egui::SidePanel::left("agents-left")
+                } else {
+                    egui::SidePanel::right("agents-right")
+                };
+                panel
+                    .default_width(350.)
+                    .resizable(true)
+                    .show(ctx, &mut contents);
+            }
+            Dock::Top | Dock::Bottom => {
+                let panel = if dock == Dock::Top {
+                    egui::TopBottomPanel::top("agents-top")
+                } else {
+                    egui::TopBottomPanel::bottom("agents-bottom")
+                };
+                panel
+                    .default_height(230.)
+                    .resizable(true)
+                    .show(ctx, contents);
+            }
+        }
     }
 }
 
@@ -415,6 +587,77 @@ printf '%s\n' '{"type":"thread.started","thread_id":"fixture-thread"}'
             codex_turn(&executable, temp.path(), Some(&id), "follow-up", true).unwrap(),
             (id, "follow-up".into())
         );
+    }
+
+    #[test]
+    fn claude_receives_literal_text_and_resumes_returned_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let executable = temp.path().join("claude");
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+set -eu
+[ "$1" = --print ] && [ "$2" = --output-format ] && [ "$3" = json ]
+[ "$4" = --strict-mcp-config ]
+shift 4
+if [ "$#" -gt 0 ]; then
+    [ "$1" = --mcp-config ] && [ "$3" = --resume ] && [ "$4" = fixture-id ]
+    echo "$2" > config
+fi
+cat > prompt
+echo '{"result":"answer","session_id":"fixture-id","is_error":false}'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let text = "hello\n--resume $(literal)";
+        let (id, reply) = claude_turn(&executable, temp.path(), None, text, false).unwrap();
+        assert_eq!(
+            fs::read_to_string(temp.path().join("prompt")).unwrap(),
+            text
+        );
+        assert!(!temp.path().join("config").exists());
+        assert_eq!(reply, "answer");
+        claude_turn(&executable, temp.path(), Some(&id), "again", true).unwrap();
+        let config: Value =
+            serde_json::from_slice(&fs::read(temp.path().join("config")).unwrap()).unwrap();
+        assert_eq!(
+            config["mcpServers"]["cratewright"]["args"],
+            json!(["--mcp"])
+        );
+    }
+
+    #[test]
+    fn docking_reserves_the_selected_edge_for_chat() {
+        for dock in [
+            Dock::Left,
+            Dock::Right,
+            Dock::Top,
+            Dock::Bottom,
+            Dock::Floating,
+        ] {
+            let ctx = egui::Context::default();
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000., 800.));
+            let mut chat = Chat {
+                visible: true,
+                dock: Some(dock),
+                ..Default::default()
+            };
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    chat.show(ctx, None, false);
+                    let free = ctx.available_rect();
+                    assert_eq!(free.left() > screen.left(), dock == Dock::Left);
+                    assert_eq!(free.right() < screen.right(), dock == Dock::Right);
+                    assert_eq!(free.top() > screen.top(), dock == Dock::Top);
+                    assert_eq!(free.bottom() < screen.bottom(), dock == Dock::Bottom);
+                },
+            );
+        }
     }
 
     #[test]

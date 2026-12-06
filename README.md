@@ -1,16 +1,38 @@
 # Cratewright
 
-Cratewright is a standalone Rust desktop editor for Cargo workspaces on Linux. From the repository root, launch it with a directory or manifest path.
+Cratewright is a native Linux editor for Rust projects. Open a Cargo workspace to edit source files, inspect dependencies, jump to definitions, and run offline checks. The repository also includes the original [Sublime Text package](#sublime-text-prototype).
+
+## Build and launch
+
+Use a Linux graphical session with X11 or Wayland, a system linker, and a Rust toolchain with Cargo that supports the 2024 edition. From a fresh checkout, build with the repository’s lockfile and open the project picker.
 
 ```sh
-cargo run --locked -- /path/to/workspace
+git clone https://github.com/DreadChurka/Cratewright.git
+cd Cratewright
+cargo run --locked -- --welcome
 ```
+
+The executable accepts a workspace directory or a manifest path. To try it on Cratewright’s own sources, run this from the repository root.
+
+```sh
+./target/debug/cratewright Cargo.toml
+```
+
+## Open and check a workspace
+
+Cratewright starts in fullscreen. Press **F11** or use **Exit fullscreen** in the toolbar to return to a window.
 
 From the launcher, select a Cargo project on the welcome screen or choose **Open project…** to browse folders or paste a manifest path. On Corellia the picker starts in `/apps_01/Projects`. Set `CRATEWRIGHT_PROJECTS_DIR` to choose another starting directory. **New project…** creates a Rust application, library, or Cargo workspace with a starter application in the selected folder and opens it.
 
 Open a source file from **Files**, edit it, and press **Ctrl+S** to save. **Save & check** saves the active buffer and runs `cargo check --workspace --offline` in the background. The Output panel shows Cargo’s diagnostics. Dependencies must already be available locally for offline checks. Choose **Open project…** to switch. Cratewright prompts before leaving unsaved edits.
 
 The **Cargo** sidebar shows the resolved workspace members and dependencies, including package IDs, enabled features, targets, and toolchain versions. Expand a package to open its manifest or a target’s source. Registry and Git packages opened here are read-only. Choose **Reload from disk** after saving manifest changes.
+
+## GitHub
+
+Open **GitHub** in the project sidebar to see open pull requests and issues for the workspace’s GitHub repository. The panel shows up to 20 of each, most recently updated first. Select an item to open it in your browser, or select a section heading for the full list. **Refresh** fetches the latest changes.
+
+Install the GitHub CLI (`gh`) and sign in with `gh auth login`. The panel uses the CLI’s credentials and resolves the repository from the project directory.
 
 ## Rust editing
 
@@ -24,7 +46,21 @@ On Ubuntu GNOME with XWayland available, Cratewright requests the window manager
 
 Run `./linux/install.sh` from the Cratewright directory to install the executable, icon, and per-user desktop entry. The installer uses Cargo, GNU install, and desktop-file-utils. Open **Applications** and search for **Cratewright**. Rerun the installer after an upgrade.
 
-## Playwright integration
+The installer places the binary in `~/.local/bin` and the launcher and icon under `${XDG_DATA_HOME:-$HOME/.local/share}`. To launch from a terminal, run `~/.local/bin/cratewright --welcome`.
+
+## Test the native editor
+
+Run the Rust tests from the repository root. To exercise a live window and a stdio MCP client, install Python 3 and Xvfb and run the smoke test as well.
+
+```sh
+cargo test --locked
+cargo build --locked
+xvfb-run -a python3 tests/mcp_window.py target/debug/cratewright
+```
+
+The smoke test opens a temporary Cargo project, reads a source file, replaces its buffer, and checks that stale replacements fail and the file on disk retains its original contents.
+
+### Playwright integration
 
 On Linux with Node.js, Playwright Test (`@playwright/test`) and an X11 display or Xvfb, run these commands from the Cratewright directory.
 
@@ -37,7 +73,9 @@ Import `test` and `expect` from `tests/playwright/fixture.cjs`. Each test reques
 
 ## Agent messages
 
-Open **Agents → Codex** for a text conversation in the current workspace using your signed-in local Codex CLI. Press **Send** or **Ctrl+Enter**. Follow-ups resume the same Codex thread while this IDE window is open. Enable **Share via MCP** in this window to give the configured Codex client access to the live editor buffer.
+Open **Agents** and use **Dock** to choose **Left**, **Right**, **Top**, **Bottom**, or **Floating**. Drag the divider to resize a docked panel. The editor remembers the dock location across restarts. Click **Agents** again to hide or reopen it.
+
+Choose **Codex** or **Claude** to chat in the current workspace. Install and sign in to the corresponding local CLI (`codex` or `claude`) and make sure it is on the editor’s PATH. Press **Send** or **Ctrl+Enter**. Each agent keeps its own draft and conversation per workspace while the window is open. **Share via MCP** makes the live buffer available to Claude and to a Codex client configured as described below.
 
 Choose **Agents → Mailbox** to message a named Corellia agent through the local agent bus. Enter its mailbox name, such as `ada`. Messages come from `cratewright`; replies addressed there appear automatically. The broker retains mailbox history across restarts. This mode requires `curl` and the local broker.
 
@@ -64,3 +102,16 @@ With Xvfb, Python 3 and Cargo installed, run the following from the repository r
 ```sh
 xvfb-run -a python3 tests/run_editor_test.py /path/to/sublime_text
 ```
+
+## Troubleshooting
+
+| Symptom | What to check |
+| --- | --- |
+| Cargo reports a missing dependency during an offline check | Run `cargo fetch` from the workspace in a terminal with network access. Then choose **Reload from disk** and retry **Save & check**. |
+| Hover or go-to-definition appears unresponsive | Check that `rust-analyzer --version` succeeds and allow time for indexing after opening a workspace. |
+| An MCP client cannot connect | Open the workspace, enable **Share via MCP**, and use **Copy MCP config** from that window. Verify both processes use the same private runtime directory. |
+| A save reports that the file changed on disk | Compare the on-disk file with the active buffer before reconciling the two versions. Cratewright retains the unsaved text when it detects a conflict. |
+
+## License
+
+Cratewright is distributed under the [GNU General Public License, version 3](LICENSE).
